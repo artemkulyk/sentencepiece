@@ -482,6 +482,152 @@ TEST(NormalizerTest, StatusTest) {
   }
 }
 
+// Tests that the fast path taken for prefixes that cannot start a rule or a
+// user-defined symbol produces exactly the same output as the general path,
+// including malformed UTF-8 handling and whitespace treatment.
+TEST(NormalizerTest, NormalizeFastPathEquivalenceTest) {
+  // Rule set where "a", "京都" start rules, but most bytes do not.
+  Builder::CharsMap charsmap;
+  auto AddRule = [&](const std::string& src, const std::string& trg) {
+    Builder::Chars src_chars, trg_chars;
+    for (const char32_t c : string_util::UTF8ToUnicodeText(src)) {
+      src_chars.push_back(c);
+    }
+    for (const char32_t c : string_util::UTF8ToUnicodeText(trg)) {
+      trg_chars.push_back(c);
+    }
+    charsmap[src_chars] = trg_chars;
+  };
+  AddRule("a", "A");
+  AddRule("京都", "Tokyo");
+  NormalizerSpec spec;
+  EXPECT_TRUE(
+      Builder::CompileCharsMap(charsmap, spec.mutable_precompiled_charsmap())
+          .ok());
+
+  {
+    const Normalizer normalizer(spec);
+    // Rule-matching prefixes go through the trie path.
+    EXPECT_EQ(WS "A", normalizer.Normalize("a"));
+    EXPECT_EQ(WS "Tokyoni", normalizer.Normalize("京都ni"));
+    EXPECT_EQ(WS "Tokyo" WS "A", normalizer.Normalize("京都 a"));
+    // Non-matching ASCII prefixes take the fast path.
+    EXPECT_EQ(WS "xyz" WS "012", normalizer.Normalize("xyz 012"));
+    // Non-matching multi-byte prefixes take the fast path with UTF-8 decode.
+    EXPECT_EQ(WS "éé" WS "A", normalizer.Normalize("éé a"));
+    // Malformed UTF-8 is replaced by U+FFFD, consuming one byte.
+    EXPECT_EQ(WS "Abc" RC "xy", normalizer.Normalize("abc\x80xy"));
+    EXPECT_EQ(WS "Ab" RC RC "xy", normalizer.Normalize("ab\xe3\x81xy"));
+    EXPECT_EQ(WS "A" RC RC RC "xy", normalizer.Normalize("a\xf3\x81\x81xy"));
+    // Whitespace collapsing still applies on the fast path.
+    EXPECT_EQ(WS "x" WS "y", normalizer.Normalize("x    y"));
+    EXPECT_EQ(WS "x" WS "y", normalizer.Normalize("  x y  "));
+  }
+
+  // Without normalization rules every character takes the fast path.
+  {
+    NormalizerSpec identity_spec;
+    const Normalizer normalizer(identity_spec);
+    EXPECT_EQ(WS "hello" WS "world", normalizer.Normalize("hello world"));
+    EXPECT_EQ(WS "abc" RC "xy", normalizer.Normalize("abc\x80xy"));
+  }
+}
+
+// Tests the first-byte prefilter contract of PrefixMatcher::MayMatchByte().
+TEST(NormalizerTest, PrefixMatcherMayMatchByteTest) {
+  const PrefixMatcher matcher({"abc", "xy", "京都"});
+  EXPECT_TRUE(matcher.MayMatchByte('a'));
+  EXPECT_TRUE(matcher.MayMatchByte('x'));
+  EXPECT_TRUE(matcher.MayMatchByte(static_cast<char>(0xE4)));  // 京都 = 0xE4...
+  EXPECT_FALSE(matcher.MayMatchByte('b'));
+  EXPECT_FALSE(matcher.MayMatchByte('q'));
+  EXPECT_FALSE(matcher.MayMatchByte('z'));
+
+  // A matcher without keys can never match anything.
+  const PrefixMatcher empty_matcher({});
+  EXPECT_FALSE(empty_matcher.MayMatchByte('a'));
+  EXPECT_FALSE(empty_matcher.MayMatchByte('x'));
+}
+
+// Tests that a normalizer with an attached prefix matcher produces the same
+// output as a matcher-less normalizer for text that cannot start a
+// user-defined symbol, while user-defined symbols are still preserved.
+TEST(NormalizerTest, NormalizeWithPrefixMatcherFastPathTest) {
+  auto spec = MakeDefaultSpec();
+  const Normalizer plain(spec);
+  Normalizer normalizer(spec);
+  const PrefixMatcher matcher({"<date>", "京都"});
+  normalizer.SetPrefixMatcher(&matcher);
+
+  // Text without '<' or the 京都 lead byte (0xE4) cannot start a user-defined
+  // symbol; it must normalize exactly as without the matcher.
+  EXPECT_EQ(plain.Normalize("hello world"),
+            normalizer.Normalize("hello world"));
+  EXPECT_EQ(plain.Normalize("abc\x80xy"), normalizer.Normalize("abc\x80xy"));
+  EXPECT_EQ(plain.Normalize("x    y"), normalizer.Normalize("x    y"));
+  // User-defined symbols are preserved, including multi-byte ones.
+  EXPECT_EQ(WS "<date>" WS "ok", normalizer.Normalize("<date> ok"));
+  EXPECT_EQ(plain.Normalize("xyz"), normalizer.Normalize("xyz"));
+}
+
+// The heading-space loop always calls NormalizePrefix(); disable it so the
+// counter only reflects the main loop.
+NormalizerSpec SpecWithoutHeadingSpaceStrip() {
+  NormalizerSpec spec;
+  spec.set_remove_extra_whitespaces(false);
+  return spec;
+}
+
+TEST(NormalizerTest, NormalizeFastPathSkipsNormalizePrefixTest) {
+  {
+    // Normalizer stores a pointer to the spec; it must outlive the object.
+    const auto spec = SpecWithoutHeadingSpaceStrip();
+    const Normalizer normalizer(spec);
+    EXPECT_EQ(WS "hello", normalizer.Normalize("hello"));
+    EXPECT_EQ(0, normalizer.normalize_prefix_calls_);
+  }
+
+  Builder::CharsMap charsmap;
+  auto AddRule = [&](const std::string& src, const std::string& trg) {
+    Builder::Chars src_chars, trg_chars;
+    for (const char32_t c : string_util::UTF8ToUnicodeText(src)) {
+      src_chars.push_back(c);
+    }
+    for (const char32_t c : string_util::UTF8ToUnicodeText(trg)) {
+      trg_chars.push_back(c);
+    }
+    charsmap[src_chars] = trg_chars;
+  };
+  AddRule("a", "A");
+  NormalizerSpec rule_spec = SpecWithoutHeadingSpaceStrip();
+  EXPECT_TRUE(Builder::CompileCharsMap(charsmap,
+                                       rule_spec.mutable_precompiled_charsmap())
+                  .ok());
+
+  {
+    const Normalizer normalizer(rule_spec);
+    EXPECT_EQ(WS "xyz", normalizer.Normalize("xyz"));
+    EXPECT_EQ(0, normalizer.normalize_prefix_calls_);
+  }
+  {
+    const Normalizer normalizer(rule_spec);
+    EXPECT_EQ(WS "A", normalizer.Normalize("a"));
+    EXPECT_GT(normalizer.normalize_prefix_calls_, 0);
+  }
+
+  {
+    const auto spec = SpecWithoutHeadingSpaceStrip();
+    Normalizer normalizer(spec);
+    const PrefixMatcher matcher({"<date>"});
+    normalizer.SetPrefixMatcher(&matcher);
+    EXPECT_EQ(WS "hello", normalizer.Normalize("hello"));
+    EXPECT_EQ(0, normalizer.normalize_prefix_calls_);
+    normalizer.normalize_prefix_calls_ = 0;
+    EXPECT_EQ(WS "<date>", normalizer.Normalize("<date>"));
+    EXPECT_GT(normalizer.normalize_prefix_calls_, 0);
+  }
+}
+
 TEST(NormalizerTest, PrefixMatcherTest) {
   const PrefixMatcher matcher({"abc", "ab", "xy", "京都"});
   bool found;

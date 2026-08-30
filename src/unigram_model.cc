@@ -798,6 +798,7 @@ EncodeResult Model::EncodeOptimized(absl::string_view normalized) const {
   const float unk_score = min_score() - kUnkPenalty;
   // The ends are exclusive.
   std::vector<BestPathNode> best_path_ends_at(size + 1);
+  const int piece_size = GetPieceSize();
   // Generate lattice on-the-fly (not stored) and update best_path_ends_at.
   size_t starts_at = 0;
   const float kScoreResetThreshold = 100000.0f;
@@ -825,7 +826,7 @@ EncodeResult Model::EncodeOptimized(absl::string_view normalized) const {
       const int ret =
           trie_->traverse(normalized.data(), node_pos, key_pos, key_pos + 1);
       if (ret == -2) break;
-      if (ret >= 0 && ret < GetPieceSize()) {
+      if (ret >= 0 && ret < piece_size) {
         if (IsUnusedInlined(ret)) continue;
         max_frontier = std::max(max_frontier, key_pos);
         // Update the best path node.

@@ -83,6 +83,18 @@ void ModelInterface::InitializePieces(bool use_reserved_id_map) {
   reserved_id_map_.clear();
   unk_id_ = -1;
 
+  // Caches the score and type of every piece up front, before any validation
+  // early-return below, so that the flat caches stay consistent with
+  // |model_proto_| even when initialization fails.
+  const int num_pieces = model_proto_->pieces_size();
+  piece_scores_.resize(num_pieces);
+  piece_types_.resize(num_pieces);
+  for (int i = 0; i < num_pieces; ++i) {
+    const auto& sp = model_proto_->pieces(i);
+    piece_scores_[i] = sp.score();
+    piece_types_[i] = static_cast<uint8_t>(sp.type());
+  }
+
   std::set<absl::string_view> user_defined_symbols;
   std::vector<bool> byte_found(256, false);
 

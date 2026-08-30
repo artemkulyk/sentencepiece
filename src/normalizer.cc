@@ -36,6 +36,35 @@
 
 namespace sentencepiece {
 namespace normalizer {
+namespace {
+// REPLACEMENT CHARACTER (U+FFFD) in UTF-8, emitted in place of malformed
+// UTF-8 sequences.
+constexpr absl::string_view kReplacementCharacter = "\xEF\xBF\xBD";
+
+// Resolves the prefix of |input| that normalizes to itself: a valid UTF-8
+// character maps to itself, a malformed byte maps to U+FFFD and consumes one
+// byte. Sets |out| to the normalized form and returns the consumed length.
+inline int ResolveIdentityPrefix(absl::string_view input,
+                                 absl::string_view* out) {
+  const auto first_byte = static_cast<unsigned char>(input.data()[0]);
+  if (first_byte < 0x80) {
+    // ASCII bytes are always valid UTF-8 and consume exactly one byte.
+    *out = input.substr(0, 1);
+    return 1;
+  }
+  size_t length = 0;
+  if (!string_util::IsValidDecodeUTF8(input, &length)) {
+    // Found a malformed utf8.
+    // The rune is set to be 0xFFFD (REPLACEMENT CHARACTER),
+    // which is a valid Unicode of three bytes in utf8,
+    // but here we only consume one byte.
+    *out = kReplacementCharacter;
+    return 1;
+  }
+  *out = input.substr(0, length);
+  return static_cast<int>(length);
+}
+}  // namespace
 
 Normalizer::Normalizer(const NormalizerSpec& spec,
                        const TrainerSpec& trainer_spec)
@@ -81,6 +110,18 @@ void Normalizer::Init() {
       status_ = absl::InternalError("precompiled_charsmap is invalid.");
       trie_.reset();
       return;
+    }
+
+    // Probes the trie for the set of bytes that start at least one rule.
+    // A lookup whose first byte is not in this set cannot match any rule,
+    // so the prefix search can be skipped entirely.
+    for (int b = 0; b < 256; ++b) {
+      const char c = static_cast<char>(static_cast<unsigned char>(b));
+      std::size_t node_pos = 0;
+      std::size_t key_pos = 0;
+      if (trie_->traverse(&c, node_pos, key_pos, key_pos + 1) != -2) {
+        rule_first_bytes_[b >> 6] |= (1ULL << (b & 63));
+      }
     }
   }
 }
@@ -142,8 +183,24 @@ absl::Status Normalizer::Normalize(absl::string_view input,
 
   bool is_prev_space = spec_->remove_extra_whitespaces();
   while (!input.empty()) {
-    auto p = NormalizePrefix(input);
-    absl::string_view sp = p.first;
+    // Fast path: when neither the user-defined symbol matcher nor a
+    // normalization rule can start with the input's first byte, the prefix
+    // normalizes to itself (or to the replacement character for malformed
+    // UTF-8), so there is no need to call NormalizePrefix().
+    absl::string_view sp;
+    int consumed_len = 0;
+    const auto first_byte = static_cast<unsigned char>(input.data()[0]);
+    const bool may_match_prefix =
+        (matcher_ != nullptr && matcher_->MayMatchByte(input.data()[0])) ||
+        (trie_ != nullptr && (rule_first_bytes_[first_byte >> 6] &
+                              (1ULL << (first_byte & 63))) != 0);
+    if (!may_match_prefix) {
+      consumed_len = ResolveIdentityPrefix(input, &sp);
+    } else {
+      auto p = NormalizePrefix(input);
+      sp = p.first;
+      consumed_len = p.second;
+    }
 
     // Removes heading spaces in sentence piece,
     // if the previous sentence piece ends with whitespace.
@@ -152,20 +209,30 @@ absl::Status Normalizer::Normalize(absl::string_view input,
 
     if (!sp.empty()) {
       const char* data = sp.data();
-      for (size_t n = 0; n < sp.size(); ++n) {
+      // Appends the normalized prefix as space-free runs of bytes instead of
+      // byte by byte. Space characters (replaced with the meta symbol) are
+      // handled one at a time.
+      size_t n = 0;
+      while (n < sp.size()) {
         if (data[n] == ' ') {
           add_ws();
-        } else {
-          *normalized += data[n];
-          if (norm_to_orig) norm_to_orig->push_back(consumed);
+          ++n;
+          continue;
         }
+        size_t m = n + 1;
+        while (m < sp.size() && data[m] != ' ') ++m;
+        normalized->append(data + n, m - n);
+        if (norm_to_orig) {
+          norm_to_orig->insert(norm_to_orig->end(), m - n, consumed);
+        }
+        n = m;
       }
       // Checks whether the last character of sp is whitespace.
-      is_prev_space = absl::EndsWith(sp, " ");
+      is_prev_space = data[sp.size() - 1] == ' ';
     }
 
-    consumed += p.second;
-    input.remove_prefix(p.second);
+    consumed += consumed_len;
+    input.remove_prefix(consumed_len);
     if (!spec_->remove_extra_whitespaces()) {
       is_prev_space = false;
     }
@@ -203,6 +270,7 @@ std::string Normalizer::Normalize(absl::string_view input) const {
 
 std::pair<absl::string_view, int> Normalizer::NormalizePrefix(
     absl::string_view input) const {
+  ++normalize_prefix_calls_;
   if (input.empty()) return {};
 
   if (matcher_ != nullptr) {
@@ -214,7 +282,9 @@ std::pair<absl::string_view, int> Normalizer::NormalizePrefix(
   size_t longest_length = 0;
   size_t longest_value = 0;
 
-  if (trie_ != nullptr) {
+  const auto first_byte = static_cast<unsigned char>(input.data()[0]);
+  if (trie_ != nullptr &&
+      (rule_first_bytes_[first_byte >> 6] & (1ULL << (first_byte & 63))) != 0) {
     // Allocates trie_results in stack, which makes the encoding speed 36%
     // faster. (38k sentences/sec => 60k sentences/sec). Builder checks that the
     // result size never exceeds kMaxTrieResultsSize. This array consumes
@@ -245,19 +315,7 @@ std::pair<absl::string_view, int> Normalizer::NormalizePrefix(
   std::pair<absl::string_view, int> result;
   if (longest_length == 0 || longest_length > input.size() ||
       longest_value >= normalized_.size()) {
-    size_t length = 0;
-    if (!string_util::IsValidDecodeUTF8(input, &length)) {
-      // Found a malformed utf8.
-      // The rune is set to be 0xFFFD (REPLACEMENT CHARACTER),
-      // which is a valid Unicode of three bytes in utf8,
-      // but here we only consume one byte.
-      result.second = 1;
-      static constexpr absl::string_view kReplacementChar = "\xEF\xBF\xBD";
-      result.first = kReplacementChar;
-    } else {
-      result.second = length;
-      result.first = absl::string_view(input.data(), result.second);
-    }
+    result.second = ResolveIdentityPrefix(input, &result.first);
   } else {
     result.second = longest_length;
     // No need to pass the size of normalized sentence,
@@ -351,11 +409,24 @@ PrefixMatcher::PrefixMatcher(const std::set<absl::string_view>& dic) {
                    const_cast<size_t*>(lengths.data()), nullptr) != 0) {
     LOG(ERROR) << "Failed to build the TRIE for PrefixMatcher";
     trie_.reset();
+    return;
   }
+  for (const auto& it : dic) {
+    const auto c = static_cast<unsigned char>(it.data()[0]);
+    first_bytes_[c >> 6] |= (1ULL << (c & 63));
+  }
+  has_keys_ = true;
 }
 
 int PrefixMatcher::PrefixMatch(absl::string_view w, bool* found) const {
   if (trie_ == nullptr) {
+    if (found) *found = false;
+    return std::min<int>(w.size(), string_util::OneCharLen(w.data()));
+  }
+
+  if (!w.empty() && !MayMatchByte(w.data()[0])) {
+    // Fast rejection: no key starts with this byte, so the trie walk cannot
+    // match anything.
     if (found) *found = false;
     return std::min<int>(w.size(), string_util::OneCharLen(w.data()));
   }
