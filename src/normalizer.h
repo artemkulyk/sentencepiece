@@ -15,6 +15,7 @@
 #ifndef NORMALIZER_NORMALIZER_H_
 #define NORMALIZER_NORMALIZER_H_
 
+#include <cstdint>
 #include <memory>
 #include <set>
 #include <string>
@@ -43,12 +44,28 @@ class PrefixMatcher {
   // If no entry is found, consumes one Unicode character.
   int PrefixMatch(absl::string_view w, bool* found = nullptr) const;
 
+  // Returns true if any dictionary key starts with byte `c`.
+  // A cheap prefilter: when false, PrefixMatch() is guaranteed to find
+  // nothing, so the caller can skip the trie walk. Always false when the
+  // matcher has no keys at all.
+  [[nodiscard]] bool MayMatchByte(char c) const {
+    if (!has_keys_) return false;
+    const auto b = static_cast<unsigned char>(c);
+    return (first_bytes_[b >> 6] & (1ULL << (b & 63))) != 0;
+  }
+
   // Replaces entries in `w` with `out`.
   [[nodiscard]] std::string GlobalReplace(absl::string_view w,
                                           absl::string_view out) const;
 
  private:
   std::unique_ptr<Darts::DoubleArray> trie_;
+
+  // Bitset of the first bytes of every dictionary key. A lookup whose first
+  // byte is not in this set cannot match any key and skips the trie walk.
+  // Only meaningful when |has_keys_| is true.
+  uint64_t first_bytes_[4] = {0, 0, 0, 0};
+  bool has_keys_ = false;
 };
 
 // Normalizer implements a simple text normalizer with
@@ -99,8 +116,7 @@ class Normalizer {
  private:
   FRIEND_TEST(NormalizerTest, EncodeDecodePrecompiledCharsMapTest);
   FRIEND_TEST(NormalizerTest, ManySharedPrefixesTest);
-
-  void Init();
+  FRIEND_TEST(NormalizerTest, NormalizeFastPathSkipsNormalizePrefixTest);
 
   // Normalizes the prefix of |input| and returns the pair of
   // normalized prefix and length we must consume after
@@ -117,6 +133,8 @@ class Normalizer {
   [[nodiscard]] std::pair<absl::string_view, int> NormalizePrefix(
       absl::string_view input) const;
 
+  void Init();
+
   // Encodes trie_blob and normalized string and return compiled blob.
   static std::string EncodePrecompiledCharsMap(absl::string_view trie_blob,
                                                absl::string_view normalized);
@@ -130,6 +148,10 @@ class Normalizer {
   // Maximum size of the return value of Trie, which corresponds
   // to the maximum size of shared common prefix in the chars map.
   static constexpr int kMaxTrieResultsSize = 32;
+
+  // Bitset of the bytes that start at least one normalization rule of the
+  // precompiled charsmap trie. Computed once in Init().
+  uint64_t rule_first_bytes_[4] = {0, 0, 0, 0};
 
   // Internal trie for efficient longest matching.
   std::unique_ptr<Darts::DoubleArray> trie_;
@@ -153,6 +175,8 @@ class Normalizer {
 
   // Normalizer's status.
   absl::Status status_;
+
+  mutable int normalize_prefix_calls_ = 0;
 };
 }  // namespace sentencepiece::normalizer
 

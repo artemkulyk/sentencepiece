@@ -273,9 +273,9 @@ absl::Status SentencePieceProcessor::PopulateSentencePieceText(
 
     RET_CHECK(!w.empty()) << "Empty piece is not allowed.";
 
-    const bool is_unk = IsUnknown(id);
+    const bool is_unk = model_->IsUnknown(id);
 
-    if (IsControl(id)) {
+    if (model_->IsControl(id)) {
       // Control symbol has no corresponding source surface, so begin == end.
       auto* sp = spt->add_pieces();
       sp->set_piece(w.data(), w.size());
@@ -466,10 +466,10 @@ absl::Status SentencePieceProcessor::Decode(
   auto DecodeSentencePiece =
       [&](absl::string_view piece, int id,
           bool is_bos_ws) -> std::pair<std::string, bool> {
-    if (IsControl(id)) {                 // <s>, </s>
+    if (model_->IsControl(id)) {         // <s>, </s>
       return std::make_pair("", false);  // invisible symbol.
-    } else if (IsUnknown(id)) {
-      if (IdToPiece(id) == piece) {  // <unk>
+    } else if (model_->IsUnknown(id)) {
+      if (model_->IdToPiece(id) == piece) {  // <unk>
         return std::make_pair(std::string(unk_surface), false);
       } else {  // return piece when piece is not <unk>.
         return std::make_pair(std::string(piece), false);
@@ -493,15 +493,29 @@ absl::Status SentencePieceProcessor::Decode(
       }
     }
 
-    return std::make_pair(absl::StrReplaceAll(piece, {{kSpaceSymbol, " "}}),
-                          has_bos_ws);
+    // Builds the surface with every kSpaceSymbol replaced by " ", avoiding
+    // the temporary string that absl::StrReplaceAll() would build per piece.
+    std::string surface;
+    surface.reserve(piece.size());
+    size_t start = 0;
+    while (true) {
+      const size_t pos = piece.find(kSpaceSymbol, start);
+      if (pos == absl::string_view::npos) {
+        surface.append(piece.data() + start, piece.size() - start);
+        break;
+      }
+      surface.append(piece.data() + start, pos - start);
+      surface += ' ';
+      start = pos + kSpaceSymbol.size();
+    }
+    return std::make_pair(std::move(surface), has_bos_ws);
   };
 
   spt->mutable_pieces()->Reserve(pieces.size());
   for (absl::string_view w : pieces) {
     auto* sp = spt->add_pieces();
     sp->mutable_piece()->assign(w.data(), w.size());
-    sp->set_id(PieceToId(w));
+    sp->set_id(model_->PieceToId(w));
   }
 
   ABSL_RETURN_IF_ERROR(ApplyExtraOptions(decode_extra_options_, spt));
@@ -575,7 +589,7 @@ absl::Status SentencePieceProcessor::Decode(
 
   for (int i = 0; i < spt->pieces_size(); ++i) {
     const auto& sp = spt->pieces(i);
-    if (!IsByte(sp.id())) {
+    if (!model_->IsByte(sp.id())) {
       ABSL_RETURN_IF_ERROR(ProcessBytePieces(byte_start, i));
 
       // if we have seen a bos_ws token or any non-empty token
@@ -921,8 +935,8 @@ absl::Status SentencePieceProcessor::ParallelEncodeInternal(
         //   unknown character. Intermediate byte pieces (begin == end) do not.
         // - Normal pieces (including dummy prefix space) always get their
         // surface.
-        if (!IsControl(piece.id())) {
-          if (!IsByte(piece.id()) || sp->begin() != sp->end()) {
+        if (!model_->IsControl(piece.id())) {
+          if (!model_->IsByte(piece.id()) || sp->begin() != sp->end()) {
             auto tmp = input.substr(sp->begin(), sp->end() - sp->begin());
             sp->set_surface(tmp.data(), tmp.size());
           }
@@ -1252,7 +1266,7 @@ absl::Status SentencePieceProcessor::EncodeOptimized(
     const absl::string_view w = piece.first;
     RET_CHECK(!piece.first.empty()) << "Empty piece is not allowed.";
     const int id = piece.second;
-    if (IsControl(id)) {
+    if (model_->IsControl(id)) {
       if constexpr (std::is_same_v<T, int>) {
         output->emplace_back(id);
       } else {
@@ -1260,7 +1274,7 @@ absl::Status SentencePieceProcessor::EncodeOptimized(
       }
       is_prev_unk = false;
     } else {
-      const bool is_unk = IsUnknown(id);
+      const bool is_unk = model_->IsUnknown(id);
       if (is_unk && byte_fallback_enabled) {
         for (size_t i = 0; i < w.size(); ++i) {
           if constexpr (std::is_same_v<T, int>) {
@@ -1350,22 +1364,23 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
   };
 
   bool is_bos_ws = true;
+  const int num_pieces = GetPieceSize();
   for (const auto& item : active_input) {
     int id = -1;
     absl::string_view piece;
     if constexpr (std::is_same_v<T, int>) {
       id = item;
-      if (id < 0 || id >= GetPieceSize()) {
+      if (id < 0 || id >= num_pieces) {
         return absl::Status(absl::StatusCode::kOutOfRange,
                             absl::StrCat("Invalid id: ", id));
       }
-      piece = IdToPiece(id);
+      piece = model_->IdToPiece(id);
     } else {
       piece = item;
-      id = PieceToId(piece);
+      id = model_->PieceToId(piece);
     }
 
-    if (IsByte(id)) {
+    if (model_->IsByte(id)) {
       const int byte = PieceToByte(piece);
       RET_CHECK_LE(0, byte);
       byte_queue.append(1, byte);
@@ -1375,7 +1390,7 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
         is_bos_ws = false;
       }
 
-      if (IsControl(id)) {
+      if (model_->IsControl(id)) {
         continue;
       }
 
@@ -1393,15 +1408,26 @@ absl::Status SentencePieceProcessor::DecodeOptimized(
         }
       }
 
-      if (IsUnknown(id)) {
-        if (IdToPiece(id) == piece) {
+      if (model_->IsUnknown(id)) {
+        if (model_->IdToPiece(id) == piece) {
           absl::StrAppend(detokenized, unk_surface);
         } else {
           absl::StrAppend(detokenized, piece);
         }
       } else {
-        absl::StrAppend(detokenized,
-                        absl::StrReplaceAll(p, {{kSpaceSymbol, " "}}));
+        // Appends `p` with every kSpaceSymbol replaced by " ", avoiding the
+        // temporary string that absl::StrReplaceAll() would build per piece.
+        size_t start = 0;
+        while (true) {
+          const size_t pos = p.find(kSpaceSymbol, start);
+          if (pos == absl::string_view::npos) {
+            detokenized->append(p.data() + start, p.size() - start);
+            break;
+          }
+          detokenized->append(p.data() + start, pos - start);
+          *detokenized += ' ';
+          start = pos + kSpaceSymbol.size();
+        }
       }
 
       if (has_bos_ws || !detokenized->empty()) {

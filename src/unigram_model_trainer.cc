@@ -211,7 +211,10 @@ absl::Status TrainerModel::SetSentencePieces(SentencePieces&& sentencepieces) {
   model_proto_ = &model_proto_data_;
   std::vector<std::pair<absl::string_view, int>> pieces;
 
-  for (size_t i = 0; i < sentencepieces_.size(); ++i) {
+  const size_t size = sentencepieces_.size();
+  piece_scores_.resize(size);
+  piece_types_.resize(size);
+  for (size_t i = 0; i < size; ++i) {
     const absl::string_view w = sentencepieces_[i].first;  // piece
     const float score = sentencepieces_[i].second;         // score.
     RET_CHECK(!std::isnan(score));
@@ -220,6 +223,10 @@ absl::Status TrainerModel::SetSentencePieces(SentencePieces&& sentencepieces) {
     auto* piece = model_proto_data_.add_pieces();
     piece->set_piece(w.data(), w.size());
     piece->set_score(score);
+    // Mirrors InitializePieces(): caches score and type (always NORMAL for
+    // trained pieces) in the flat arrays used by the encoding hot paths.
+    piece_scores_[i] = score;
+    piece_types_[i] = static_cast<uint8_t>(ModelProto::SentencePiece::NORMAL);
   }
 
   BuildTrie(&pieces);

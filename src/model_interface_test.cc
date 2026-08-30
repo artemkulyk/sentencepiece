@@ -496,5 +496,28 @@ TEST(ModelInterfaceTest, TooLongPieceModelTest) {
   EXPECT_FALSE(model->status().ok());
 }
 
+// CHAR/WORD/BPE ctors only call InitializePieces(), so a failed init leaves
+// status_ as "piece is too long." (UNIGRAM may overwrite status_ while
+// building its trie). The flat caches must still be readable.
+TEST(ModelInterfaceTest, PieceCachesFilledOnFailedInit) {
+  const TrainerSpec::ModelType kTypes[] = {
+      TrainerSpec::CHAR, TrainerSpec::WORD, TrainerSpec::BPE};
+  for (const auto type : kTypes) {
+    ModelProto model_proto = MakeBaseModelProto(type);
+    auto* sp = model_proto.add_pieces();
+    sp->set_piece(std::string(8000, 'a'));  // kMaxPieceSize
+    sp->set_score(-1.5);
+    sp->set_type(ModelProto::SentencePiece::NORMAL);
+
+    auto model = ModelFactory::Create(model_proto);
+    EXPECT_FALSE(model->status().ok());
+    EXPECT_EQ("piece is too long.", model->status().message());
+    EXPECT_EQ(4, model->GetPieceSize());
+    EXPECT_TRUE(model->IsUnknown(0));
+    EXPECT_TRUE(model->IsControl(1));
+    EXPECT_NEAR(-1.5, model->GetScore(3), 0.0001);
+  }
+}
+
 }  // namespace
 }  // namespace sentencepiece

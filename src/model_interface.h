@@ -124,6 +124,60 @@ class ModelInterface {
     return model_proto_->pieces(id).piece();
   }
 
+  // Non-virtual (inlined) type/score queries.
+  //
+  // The virtual Is*()/GetScore() functions below can be overridden by model
+  // subclasses; these helpers skip the virtual dispatch for use inside model
+  // implementations, where the concrete type and the validity of `id` are
+  // known. Both read the flat per-piece metadata cached by InitializePieces()
+  // instead of dereferencing the protobuf repeated field.
+  //
+  // `id` must satisfy 0 <= id < GetPieceSize().
+  [[nodiscard]] float GetScoreInlined(int id) const {
+    DCHECK_GE(id, 0);
+    DCHECK_LT(static_cast<size_t>(id), piece_scores_.size());
+    return piece_scores_[id];
+  }
+
+  [[nodiscard]] bool IsUnknownInlined(int id) const {
+    DCHECK_GE(id, 0);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    return piece_types_[id] == ModelProto::SentencePiece::UNKNOWN;
+  }
+
+  [[nodiscard]] bool IsControlInlined(int id) const {
+    DCHECK_GE(id, 0);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    return piece_types_[id] == ModelProto::SentencePiece::CONTROL;
+  }
+
+  [[nodiscard]] bool IsUnusedInlined(int id) const {
+    DCHECK_GE(id, 0);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    return piece_types_[id] == ModelProto::SentencePiece::UNUSED;
+  }
+
+  [[nodiscard]] bool IsUserDefinedInlined(int id) const {
+    DCHECK_GE(id, 0);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    return piece_types_[id] == ModelProto::SentencePiece::USER_DEFINED;
+  }
+
+  [[nodiscard]] bool IsByteInlined(int id) const {
+    DCHECK_GE(id, 0);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    return piece_types_[id] == ModelProto::SentencePiece::BYTE;
+  }
+
+  [[nodiscard]] bool IsReservedId(int id) const {
+    DCHECK_GE(id, 0);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    const uint8_t type = piece_types_[id];
+    return (type != ModelProto::SentencePiece::NORMAL &&
+            type != ModelProto::SentencePiece::USER_DEFINED &&
+            type != ModelProto::SentencePiece::UNUSED);
+  }
+
   // Returns the size of sentence pieces, which is the same
   // as the size of vocabulary for NMT.
   [[nodiscard]] virtual int GetPieceSize() const {
@@ -138,47 +192,43 @@ class ModelInterface {
   // We can roughly estimate the unigram frequency of the piece.
   [[nodiscard]] virtual float GetScore(int id) const {
     DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return model_proto_->pieces(id).score();
+    DCHECK_LT(static_cast<size_t>(id), piece_scores_.size());
+    return piece_scores_[id];
   }
 
   // Returns true if `id` is unknown symbol.
   [[nodiscard]] virtual bool IsUnknown(int id) const {
     DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return (model_proto_->pieces(id).type() ==
-            ModelProto::SentencePiece::UNKNOWN);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    return piece_types_[id] == ModelProto::SentencePiece::UNKNOWN;
   }
 
   // Returns true if `id` is control symbol.
   [[nodiscard]] virtual bool IsControl(int id) const {
     DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return (model_proto_->pieces(id).type() ==
-            ModelProto::SentencePiece::CONTROL);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    return piece_types_[id] == ModelProto::SentencePiece::CONTROL;
   }
 
   // Returns true if `id` is unused symbol.
   [[nodiscard]] virtual bool IsUnused(int id) const {
     DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return (model_proto_->pieces(id).type() ==
-            ModelProto::SentencePiece::UNUSED);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    return piece_types_[id] == ModelProto::SentencePiece::UNUSED;
   }
 
   // Returns true if `id` is user defined symbol.
   [[nodiscard]] virtual bool IsUserDefined(int id) const {
     DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return (model_proto_->pieces(id).type() ==
-            ModelProto::SentencePiece::USER_DEFINED);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    return piece_types_[id] == ModelProto::SentencePiece::USER_DEFINED;
   }
 
   // Returns true if `id` is byte symbol.
   [[nodiscard]] virtual bool IsByte(int id) const {
     DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return (model_proto_->pieces(id).type() == ModelProto::SentencePiece::BYTE);
+    DCHECK_LT(static_cast<size_t>(id), piece_types_.size());
+    return piece_types_[id] == ModelProto::SentencePiece::BYTE;
   }
 
   [[nodiscard]] virtual bool ByteFallbackEnabled() const {
@@ -194,56 +244,6 @@ class ModelInterface {
   // segmentation (since BPE merge only looks up in `pieces_`).
   void InitializePieces(bool use_reserved_id_map);
 
-  // Non-virtual (inlined) implementation for faster execution.
-  [[nodiscard]] float GetScoreInlined(int id) const {
-    DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return model_proto_->pieces(id).score();
-  }
-
-  [[nodiscard]] bool IsUnknownInlined(int id) const {
-    DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return (model_proto_->pieces(id).type() ==
-            ModelProto::SentencePiece::UNKNOWN);
-  }
-
-  [[nodiscard]] bool IsControlInlined(int id) const {
-    DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return (model_proto_->pieces(id).type() ==
-            ModelProto::SentencePiece::CONTROL);
-  }
-
-  [[nodiscard]] bool IsUnusedInlined(int id) const {
-    DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return (model_proto_->pieces(id).type() ==
-            ModelProto::SentencePiece::UNUSED);
-  }
-
-  [[nodiscard]] bool IsUserDefinedInlined(int id) const {
-    DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return (model_proto_->pieces(id).type() ==
-            ModelProto::SentencePiece::USER_DEFINED);
-  }
-
-  [[nodiscard]] bool IsByteInlined(int id) const {
-    DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    return (model_proto_->pieces(id).type() == ModelProto::SentencePiece::BYTE);
-  }
-
-  [[nodiscard]] bool IsReservedId(int id) const {
-    DCHECK_GE(id, 0);
-    DCHECK_LT(id, model_proto_->pieces_size());
-    const auto& piece = model_proto_->pieces(id);
-    return (piece.type() != ModelProto::SentencePiece::NORMAL &&
-            piece.type() != ModelProto::SentencePiece::USER_DEFINED &&
-            piece.type() != ModelProto::SentencePiece::UNUSED);
-  }
-
   const ModelProto* model_proto_ = nullptr;
 
   // PrefixMatcher for user defined symbols.
@@ -257,6 +257,15 @@ class ModelInterface {
 
   // unknown id.
   int unk_id_ = 0;
+
+  // Flat per-piece metadata indexed by vocab id, cached at load time.
+  // Reading a piece's score or type from the protobuf repeated field requires
+  // several dependent memory loads (array of message pointers followed by the
+  // message object itself), which dominates the cost of the inner encoding
+  // loops on large vocabularies. These flat arrays turn each query into a
+  // single sequential read.
+  std::vector<float> piece_scores_;   // score of each piece.
+  std::vector<uint8_t> piece_types_;  // ModelProto::SentencePiece::Type enum.
 
   // status.
   absl::Status status_;
