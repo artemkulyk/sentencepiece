@@ -580,7 +580,9 @@ NormalizerSpec SpecWithoutHeadingSpaceStrip() {
 
 TEST(NormalizerTest, NormalizeFastPathSkipsNormalizePrefixTest) {
   {
-    const Normalizer normalizer(SpecWithoutHeadingSpaceStrip());
+    // Normalizer stores a pointer to the spec; it must outlive the object.
+    const auto spec = SpecWithoutHeadingSpaceStrip();
+    const Normalizer normalizer(spec);
     EXPECT_EQ(WS "hello", normalizer.Normalize("hello"));
     EXPECT_EQ(0, normalizer.normalize_prefix_calls_);
   }
@@ -614,7 +616,8 @@ TEST(NormalizerTest, NormalizeFastPathSkipsNormalizePrefixTest) {
   }
 
   {
-    Normalizer normalizer(SpecWithoutHeadingSpaceStrip());
+    const auto spec = SpecWithoutHeadingSpaceStrip();
+    Normalizer normalizer(spec);
     const PrefixMatcher matcher({"<date>"});
     normalizer.SetPrefixMatcher(&matcher);
     EXPECT_EQ(WS "hello", normalizer.Normalize("hello"));
